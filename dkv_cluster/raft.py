@@ -35,6 +35,7 @@ from typing import Any
 
 from .clock import SimClock
 from .lsm import frame_record, parse_record
+from .metrics import Metrics
 from .network import SimulatedNetwork
 from .state_machine import KVStateMachine
 
@@ -138,7 +139,10 @@ class RaftNode:
         self.config_index = 0
         self._snapshot_data: dict[str, str] = {}
 
-        self.state_machine = KVStateMachine(self.dir, memtable_threshold)
+        self._metrics = Metrics()
+        self.state_machine = KVStateMachine(
+            self.dir, memtable_threshold, metrics=self._metrics
+        )
         self._load_persistent(initial_config)
 
         # Volatile leader state.
@@ -150,6 +154,9 @@ class RaftNode:
         self._last_heartbeat_sent = -10**9
         self._pending_reads: dict[int, dict[str, Any]] = {}
         self._next_read_id = 1
+        # (key, expire_at) pairs this leader has already appended an
+        # expire entry for and not yet seen applied or superseded.
+        self._pending_expires: set[tuple[str, int]] = set()
         self._prevotes: set[str] = set()
         self._votes: set[str] = set()
         self._prospective_term = 0
@@ -298,6 +305,7 @@ class RaftNode:
         if self.role == "leader":
             for read in self._pending_reads.values():
                 read["failed"] = True
+        self._pending_expires.clear()
         self.role = "follower"
         self.leader_id = None
         self._leader_commit_in_term = False
@@ -307,7 +315,9 @@ class RaftNode:
         self.leader_id = self.node_id
         self._last_leader_contact = self.clock.now
         self._leader_commit_in_term = False
+        self._pending_expires.clear()
         self.stats["times_leader"] += 1
+        self._metrics.inc("elections_won")
         peers = self._replication_peers()
         self.next_index = {p: self.last_log_index + 1 for p in peers}
         self.match_index = {p: 0 for p in peers}
@@ -315,6 +325,39 @@ class RaftNode:
         # entries and unlocks read-index reads.
         self._append_entry({"type": "noop"})
         self._broadcast_append_entries()
+
+    def _generate_expire_entries(self, now: int) -> None:
+        """Append replicated expire entries for leases due at ``now``.
+
+        Each ``(key, expire_at)`` pair is appended at most once per
+        leadership: pairs stay in ``_pending_expires`` until the lease
+        is applied away or superseded by a newer write.  The state
+        machine additionally ignores an expire entry whose deadline
+        no longer matches the stored lease, so an expire entry that
+        survives a leader change can never delete a fresher value.
+        """
+        leases = self.state_machine.leases()
+        self._pending_expires = {
+            pair for pair in self._pending_expires if leases.get(pair[0]) == pair[1]
+        }
+        appended = False
+        for key in sorted(leases):
+            expire_at = leases[key]
+            if expire_at > now or (key, expire_at) in self._pending_expires:
+                continue
+            self._append_entry(
+                {
+                    "type": "expire",
+                    "key": key,
+                    "expire_at": expire_at,
+                    "tick": now,
+                }
+            )
+            self._pending_expires.add((key, expire_at))
+            appended = True
+        if appended:
+            self._broadcast_append_entries()
+            self._advance_commit()  # single-node clusters commit immediately
 
     def _replication_peers(self) -> set[str]:
         peers = set(self.config.union) - {self.node_id}
@@ -332,6 +375,7 @@ class RaftNode:
             return
         if self.role == "leader":
             self._last_leader_contact = now
+            self._generate_expire_entries(now)
             if now - self._last_heartbeat_sent >= self.heartbeat_interval:
                 self._broadcast_append_entries()
             return
@@ -418,6 +462,7 @@ class RaftNode:
         self.leader_id = None
         self._votes = {self.node_id}
         self.stats["elections_started"] += 1
+        self._metrics.inc("elections_started")
         self._reset_election_timer()
         if self.config.has_majority(self._votes):
             self._become_leader()
@@ -537,6 +582,12 @@ class RaftNode:
             assert entry is not None
             entries.append(entry.to_dict())
             idx += 1
+        if entries:
+            self._metrics.inc("entries_replicated", len(entries))
+            self._metrics.inc(
+                "bytes_replicated",
+                sum(len(json.dumps(e).encode("utf-8")) for e in entries),
+            )
         self._send(
             peer,
             "AppendEntries",
@@ -709,6 +760,7 @@ class RaftNode:
         self._persist_log()
         self._persist_meta()
         self.stats["snapshots_taken"] += 1
+        self._metrics.inc("snapshots_taken")
 
     def force_snapshot(self) -> None:
         self._take_snapshot()
@@ -756,6 +808,7 @@ class RaftNode:
         self._persist_log()
         self._persist_meta()
         self.stats["snapshots_installed"] += 1
+        self._metrics.inc("snapshots_installed")
         self._send(
             sender,
             "InstallSnapshotReply",
@@ -785,17 +838,62 @@ class RaftNode:
         self._advance_commit()  # single-node clusters commit immediately
         return entry.index
 
+    def submit_system(self, command: dict[str, Any]) -> int:
+        """Append a system entry (expire/restore style).  Leader only.
+
+        System entries carry no client session, so they bypass the
+        exactly-once dedup table; the state machine makes each of
+        them safe to apply more than once.
+        """
+        if self.role != "leader":
+            raise RuntimeError(f"node {self.node_id} is not the leader")
+        entry = self._append_entry(command)
+        self._broadcast_append_entries()
+        self._advance_commit()
+        return entry.index
+
     def cached_result(self, client_id: str, seq: int) -> dict[str, Any] | None:
         return self.state_machine.cached_result(client_id, seq)
 
+    def metrics(self) -> dict[str, int]:
+        """This node's operation counters (see :mod:`dkv_cluster.metrics`)."""
+        return self._metrics.as_dict()
+
     def start_read(self, key: str) -> int:
-        """Begin a read-index linearizable read.  Leader only."""
+        """Begin a read-index linearizable single-key read.  Leader only."""
+        return self._start_read("get", key=key)
+
+    def start_read_multi(self, keys: list[str]) -> int:
+        """Begin a read-index linearizable multi-key read.  Leader only."""
+        return self._start_read("multi", keys=list(keys))
+
+    def start_scan_read(self, prefix: str = "", limit: int | None = None) -> int:
+        """Begin a read-index linearizable prefix scan.  Leader only."""
+        return self._start_read("scan", prefix=prefix, limit=limit)
+
+    def start_watch_read(
+        self,
+        since_revision: int = 0,
+        key: str | None = None,
+        prefix: str | None = None,
+    ) -> int:
+        """Begin a read-index linearizable watch poll.  Leader only."""
+        return self._start_read(
+            "watch", since_revision=since_revision, key=key, prefix=prefix
+        )
+
+    def _start_read(self, kind: str, **params: Any) -> int:
         if self.role != "leader":
             raise RuntimeError(f"node {self.node_id} is not the leader")
         read_id = self._next_read_id
         self._next_read_id += 1
         read: dict[str, Any] = {
-            "key": key,
+            "kind": kind,
+            "key": params.get("key"),
+            "keys": params.get("keys"),
+            "prefix": params.get("prefix"),
+            "limit": params.get("limit"),
+            "since_revision": params.get("since_revision", 0),
             "read_index": None,
             "hb_seq": None,
             "acks": {self.node_id},
@@ -838,11 +936,41 @@ class RaftNode:
                 self.config.has_majority(read["acks"])
                 and self.last_applied >= read["read_index"]
             ):
-                read["value"] = self.state_machine.get(read["key"])
+                read["value"] = self._serve_read(read)
                 read["done"] = True
 
-    def read_result(self, read_id: int) -> tuple[str, str | None]:
-        """Return ("pending"|"done"|"failed", value)."""
+    def _serve_read(self, read: dict[str, Any]) -> Any:
+        """Answer a confirmed read from local state and count it."""
+        now = self.clock.now
+        kind = read["kind"]
+        if kind == "get":
+            self._metrics.inc("gets")
+            self._metrics.inc("reads_served")
+            return self.state_machine.get(read["key"], now=now)
+        if kind == "multi":
+            keys = read["keys"] or []
+            self._metrics.inc("gets", len(keys))
+            self._metrics.inc("reads_served")
+            return {k: self.state_machine.get(k, now=now) for k in keys}
+        if kind == "scan":
+            self._metrics.inc("scans_served")
+            return self.state_machine.scan(
+                read["prefix"] or "", limit=read["limit"], now=now
+            )
+        if kind == "watch":
+            self._metrics.inc("watch_polls")
+            return self.state_machine.events_since(
+                read["since_revision"], key=read["key"], prefix=read["prefix"]
+            )
+        raise ValueError(f"unknown read kind: {kind!r}")
+
+    def read_result(self, read_id: int) -> tuple[str, Any]:
+        """Return ("pending"|"done"|"failed", value).
+
+        ``value`` is a string or ``None`` for single-key reads, a dict
+        for multi-key reads, a list of ``(key, value)`` tuples for
+        scans and an ``(events, revision)`` tuple for watch polls.
+        """
         read = self._pending_reads.get(read_id)
         if read is None:
             return ("failed", None)
@@ -903,5 +1031,6 @@ class RaftNode:
             "snapshot_index": self.snapshot_index,
             "members": sorted(self.config.new),
             "joint": self.config.is_joint,
-            "kv_size": len(self.state_machine.kv_items()),
+            "kv_size": len(self.state_machine.kv_items(now=self.clock.now)),
+            "revision": self.state_machine.revision,
         }

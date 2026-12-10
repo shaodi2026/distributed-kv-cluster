@@ -1,0 +1,47 @@
+# distributed-kv-cluster
+
+> Deterministic tick-based Raft + LSM key-value simulator for teaching and testing distributed-systems behavior: pure Python 3.11+, zero dependencies, no sockets/threads/wall-clock in the protocol. Raft consensus (Pre-Vote, snapshots, joint-consensus membership), LSM storage (CRC WAL, MemTable, SSTables, compaction), linearizable client with TTL leases, atomic batches, prefix scans, watch/change feed, metrics, an invariant checker with independent replay model, a declarative chaos runner, and JSON backup/restore. Not a production database — a reproducible simulator.
+
+## Quick start
+
+- Demo: `python3 examples/demo.py`
+- Tests: `PYTHONPATH=. python3 -m unittest discover -s tests`
+- Benchmarks: `PYTHONPATH=. python3 benchmarks/bench.py`
+- Library: `from dkv_cluster import Cluster`; `Cluster(["n1","n2","n3"], data_dir="./data", seed=42)`, `cluster.wait_for_leader()`, `client = cluster.client("my-client")`
+
+## Core capabilities
+
+- Raft: Pre-Vote elections, log replication with conflict hints/truncation, current-term commit rule, snapshots + InstallSnapshot, single-server membership via joint consensus with learner catch-up
+- LSM: CRC-framed WAL with fsync and torn-tail tolerant replay, MemTable flush to JSON SSTables, full-merge compaction with tombstone purge, crash recovery
+- Client: put/get/delete/cas with (client_id, seq) exactly-once dedup; read-index linearizable reads for get/batch_get/scan/watch; leader redirect and retry across failovers
+- TTL leases: `put(key, value, ttl_ticks=N)` stamps absolute `expire_at` into the command; replicated expire entries; stale expires never delete fresher writes; leases survive snapshots/backups
+- Atomic batches: `batch_put` (dict or pairs, optional per-item TTL) as one log entry, all-or-nothing validated client- and state-machine-side; `batch_get` linearizable
+- Prefix scan: `scan(prefix, limit=100)` sorted, `limit=None` for all, expired/internal keys excluded
+- Watch/change feed: monotonic revision persisted in LSM; `poll_events(since_revision, key, prefix)` and `Watcher` cursor; one event per affected key (put/delete/cas/batch_put/expire)
+- Metrics: per-node counters (puts, gets, deletes, cas_success/fail, batches, expirations, elections, snapshots, replicated entries/bytes, reads/scans/watch polls); `cluster.metrics_report()`
+- Invariant checker: single leader per term (with observed history), log matching, commit monotonicity/bounds, applied-state-equals-replay via an independent model; `cluster.check_invariants()`
+- Chaos runner: declarative plans (kill/restart/partition/isolate/heal/drop_rate/delay at ticks) + workloads, invariant observation every tick, heal-and-settle; `run_chaos`, `random_fault_plan(seed, ...)`
+- Backup/restore: JSON `dkv-backup/1` export of full state (keys + dedup + leases + revision); restore as a replicated log entry, idempotent; `export_backup`, `restore_backup`, `restore_into`
+- Determinism: seeded clock/network/RNGs; same seed + same calls = same ticks, leaders, results
+
+## Key files
+
+- `dkv_cluster/raft.py`: RaftNode — elections, replication, commit, snapshots, membership, expire generation, read-index serving
+- `dkv_cluster/state_machine.py`: KVStateMachine — dedup, TTL leases, batches, revision/events, snapshot/restore apply
+- `dkv_cluster/lsm.py`: LSMStore — WAL, MemTable, SSTables, compaction, recovery
+- `dkv_cluster/client.py`: ClusterClient + Watcher — linearizable ops, TTL stamping, batch/scan/watch
+- `dkv_cluster/cluster.py`: Cluster harness — lifecycle, faults, convergence, tick observers, metrics/invariant/chaos/backup conveniences
+- `dkv_cluster/invariants.py`: InvariantChecker + independent replay model
+- `dkv_cluster/chaos.py`: run_chaos + random_fault_plan
+- `dkv_cluster/backup.py`: export/load/restore
+- `dkv_cluster/metrics.py`: Metrics counters
+- `dkv_cluster/network.py`, `dkv_cluster/clock.py`: seeded simulated network and tick clock
+- `examples/demo.py`: deterministic end-to-end demo (output quoted verbatim in README); `benchmarks/bench.py`: seeded tick benchmarks
+- `tests/`: 179 unittest tests incl. randomized TTL-vs-model, watch reference stream, 30 seeded chaos runs, backup round-trip
+
+## Semantics notes
+
+- Reserved key prefixes `__dedup__:`, `__ttl__:`, `__meta__:` are internal; client writes to them raise ValueError.
+- Apply-time TTL visibility uses the command's stamped tick, never a node's local clock, so replicas cannot diverge.
+- Revision bumps once per affected key: put, delete-of-visible, successful cas, batch item, effective expire. Failed cas, delete-of-missing, no-op expire and dedup replays bump nothing.
+- Restore clears the in-memory event feed but keeps the backup revision; TTL leases are absolute tick deadlines interpreted on the restoring cluster's clock.

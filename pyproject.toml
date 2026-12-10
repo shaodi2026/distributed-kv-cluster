@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "distributed-kv-cluster"
-version = "0.1.0"
+version = "2.0.0"
 description = "A Raft-replicated key-value store on an LSM engine, in pure Python with a deterministic simulation harness"
 readme = "README.md"
 license = { text = "MIT" }

@@ -52,6 +52,7 @@ class Cluster:
         )
         self.nodes: dict[str, RaftNode] = {}
         self._node_counter = 0
+        self._tick_observers: list[Callable[["Cluster"], None]] = []
         initial = Config(old=None, new=frozenset(node_ids))
         for node_id in node_ids:
             self.nodes[node_id] = self._make_node(node_id, initial)
@@ -73,6 +74,20 @@ class Cluster:
         )
 
     # -- time -----------------------------------------------------------------
+    def add_tick_observer(self, observer: Callable[["Cluster"], None]) -> None:
+        """Register a callback invoked after every tick.
+
+        Observers run after message delivery and node ticks for that
+        tick, in registration order.  The chaos runner uses one to
+        apply scheduled faults and record invariant observations even
+        while a client operation is driving the clock.
+        """
+        self._tick_observers.append(observer)
+
+    def remove_tick_observer(self, observer: Callable[["Cluster"], None]) -> None:
+        if observer in self._tick_observers:
+            self._tick_observers.remove(observer)
+
     def step(self, ticks: int = 1) -> None:
         for _ in range(ticks):
             self.clock.advance(1)
@@ -81,6 +96,8 @@ class Cluster:
                 node = self.nodes[node_id]
                 if node.alive and not node.decommissioned:
                     node.tick(self.clock.now)
+            for observer in list(self._tick_observers):
+                observer(self)
 
     def run_until(
         self, predicate: Callable[["Cluster"], bool], max_steps: int = 1000
@@ -219,7 +236,8 @@ class Cluster:
         leader = self.leader()
         if leader is None:
             return False
-        reference = leader.state_machine.kv_items()
+        now = self.clock.now
+        reference = leader.state_machine.kv_items(now=now)
         for node in self.nodes.values():
             if not node.alive or node.decommissioned:
                 continue
@@ -227,12 +245,51 @@ class Cluster:
                 continue
             if node.last_applied < leader.commit_index:
                 return False
-            if node.state_machine.kv_items() != reference:
+            if node.state_machine.kv_items(now=now) != reference:
                 return False
         return True
 
     def run_until_converged(self, max_steps: int = 3000) -> bool:
         return self.run_until(lambda c: c.converged(), max_steps)
+
+    # -- v2 observability / safety -------------------------------------------------
+    def metrics_report(self) -> dict[str, Any]:
+        """Per-node counters, cluster totals and network stats."""
+        from .metrics import Metrics
+
+        per_node = {
+            nid: node.metrics() for nid, node in sorted(self.nodes.items())
+        }
+        return {
+            "tick": self.clock.now,
+            "nodes": per_node,
+            "totals": Metrics.totals(per_node),
+            "network": dict(self.network.stats),
+        }
+
+    def check_invariants(self, checker: Any = None) -> dict[str, Any]:
+        """Run the Raft invariant checker against the current state."""
+        from .invariants import check_invariants
+
+        return check_invariants(self, checker=checker)
+
+    def run_chaos(self, plan: Any, workload: Any = None, **kwargs: Any) -> dict[str, Any]:
+        """Run a declarative fault plan; see :mod:`dkv_cluster.chaos`."""
+        from .chaos import run_chaos
+
+        return run_chaos(self, plan, workload=workload, **kwargs)
+
+    def export_backup(self, path: str | Path) -> dict[str, Any]:
+        """Write a JSON backup of the leader's state to ``path``."""
+        from .backup import export_backup
+
+        return export_backup(self, path)
+
+    def restore_from(self, path: str | Path) -> "Cluster":
+        """Restore a backup into this cluster via a replicated entry."""
+        from .backup import restore_into
+
+        return restore_into(self, path)
 
     def status(self) -> dict[str, dict[str, Any]]:
         return {nid: node.status() for nid, node in sorted(self.nodes.items())}
